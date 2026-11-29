@@ -11,7 +11,8 @@ The registry (TOOLS) lists every tool with a description and its arguments, so w
   2. check each request before running it -> validate_call()
   3. run it                           -> run_tool()
 
-Tools here: search_docs (Session 3 as a tool), calculator and get_deadline.
+Tools here: search_docs (Session 3 as a tool), calculator and get_deadline. The shared
+conversation loop lives in agent.py and calls the registry helpers defined here.
 """
 import ast
 import csv
@@ -117,13 +118,18 @@ TOOLS = {
 }
 
 
-def describe_tools():
-    """One line per tool, for the system prompt, e.g. '- calculator(expression: str): ...'."""
+def describe_registry(registry):
+    """Describe any registry with the standard tool metadata shape."""
     lines = []
-    for name, tool in TOOLS.items():
+    for name, tool in registry.items():
         args = ", ".join(f"{arg}: {kind.__name__}" for arg, kind in tool["args"].items())
         lines.append(f"- {name}({args}): {tool['description']}")
     return "\n".join(lines)
+
+
+def describe_tools():
+    """Describe the Q&A agent's tools for its system prompt."""
+    return describe_registry(TOOLS)
 
 
 def validate_call(call):

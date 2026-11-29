@@ -14,8 +14,8 @@ object, and this file validates the request, runs it inside the repo, and sends 
 
 One request per run: each run starts fresh. Every step is printed while it works and logged
 to logs/harness.jsonl. Review what it changed with `git diff rag.py`; undo with `git restore rag.py`.
-It is the same loop as the one in Sessions 1-2 (tools, registry, limits, context, verification),
-with tools for coding instead of tools for answering questions.
+It shares the conversation loop in agent.py with the Sessions 1-2 Q&A agent. This harness
+supplies its own coding tools, context limits, and verification policy.
 
 Why this harness is optimized for building RAG:
 - the prompt states the RAG target (load -> chunk -> embed -> index -> retrieve ->
@@ -33,8 +33,10 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import agent
 import config
 import llm
+import tools
 
 # ---------------------------------------------------------------- settings
 WORKSPACE = config.ROOT.resolve()  # the agent may only touch files inside this folder
@@ -118,7 +120,8 @@ Your job is to build the RAG system described in README.md. The target:
 
 Work like an engineer:
 1. Inspect before you edit: list_files, then read_file the files you need.
-2. Find the TODO markers and the failing check.
+2. Find implementation TODO markers and the failing check. `TODO (Explore)` comments are
+   investigation prompts, not missing implementations; leave them unchanged unless asked.
 3. Make one small change at a time: exactly ONE tool call per reply. The harness runs only the first.
    With edit_file, put the WHOLE TODO block in "old": the TODO comment AND the placeholder lines that
    belong to it (raise NotImplementedError(...), a "..." value, a stub loop), so no old code is left behind.
@@ -162,6 +165,13 @@ Reply: {"answer": "Implemented chunk_text and search in rag.py; the smoke test p
 
 
 # ---------------------------------------------------------------- workspace guard
+# TODO (Explore, no code changes): Trace resolve_path() for "agent.py", "../outside.txt",
+# ".env", and a write to "data/deadlines.csv". Which guard rejects each unsafe path?
+# From PowerShell at the repo root, try each separately; rejected paths raise ValueError:
+#   python -c "import harness; print(harness.resolve_path('agent.py'))"
+#   python -c "import harness; print(harness.resolve_path('../outside.txt'))"
+#   python -c "import harness; print(harness.resolve_path('.env'))"
+#   python -c "import harness; print(harness.resolve_path('data/deadlines.csv', write=True))"
 def resolve_path(filename, write=False):
     """Turn a model-supplied path into an absolute path inside WORKSPACE.
     Raises ValueError for anything that escapes the repository, points at secrets, or
@@ -242,6 +252,11 @@ def edit_file(filename, old, new):
             "bytes": len(new.encode("utf-8"))}
 
 
+# TODO (Explore, no code changes): Compare ["python", "-V"], ["git", "status"], and
+# ["git", "push"]. Which checks reject a command before subprocess.run(), and why is shell=False?
+# python -c "import harness; print(harness.run_command(['python', '-V']))"
+# python -c "import harness; print(harness.run_command(['git', 'status']))"
+# python -c "import harness; print(harness.run_command(['git', 'push']))"
 def run_command(argv, limit=MAX_OUTPUT_CHARS):
     """Run an allowlisted program inside the workspace, without a shell.
     Long output keeps its start and its END: errors and summaries are printed last."""
@@ -274,6 +289,11 @@ def run_command(argv, limit=MAX_OUTPUT_CHARS):
             "output": output or "(no output)"}
 
 
+# TODO (Explore, no code changes): Follow a failing check from CHECKS through run_command().
+# Why does this function inspect the full output but return only selected lines?
+# Run the summarized check, then run its underlying command to compare outputs:
+#   python -c "import harness; print(harness.run_check('load'))"
+#   python scripts/smoke_test.py --only "Session 3: loading"
 def run_check(name):
     """Run one of the workshop checks and return only the lines that matter.
     This is the RAG-specific part: the harness knows how this repo is verified."""
@@ -346,13 +366,13 @@ TOOLS = {
 
 def describe_tools():
     """One line per tool, for the system prompt."""
-    lines = []
-    for name, tool in TOOLS.items():
-        args = ", ".join(f"{arg}: {kind.__name__}" for arg, kind in tool["args"].items())
-        lines.append(f"- {name}({args}): {tool['description']}")
-    return "\n".join(lines)
+    return tools.describe_registry(TOOLS)
 
 
+# TODO (Explore, no code changes): Trace calls with an unknown tool, a missing argument,
+# an extra argument, and a wrong argument type. How does the error get back to the model?
+# Each result is None for a valid call, or an explanation for an invalid call:
+#   python -c "import harness; cases=[{'tool':'read_file','args':{'filename':'agent.py'}},{'tool':'no_such_tool','args':{}},{'tool':'read_file','args':{}},{'tool':'read_file','args':{'filename':'agent.py','extra':1}},{'tool':'read_file','args':{'filename':1}}]; [print(harness.validate_call(case)) for case in cases]"
 def validate_call(call):
     """Check a tool call before running it. Returns None when it is fine, or a message
     the model can read and fix."""
@@ -398,7 +418,6 @@ def system_prompt():
             .replace("{commands}", ", ".join(sorted(ALLOWED_COMMANDS)))
             .replace("{tools}", describe_tools()))
 
-
 def parse_reply(text):
     """Read the model's reply as one JSON object. Raises ValueError with a useful
     message when the reply is not one (the loop sends that message back)."""
@@ -427,6 +446,10 @@ def log_event(event, **details):
         file.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
 
 
+# TODO (Explore, no code changes): Draw a long conversation before and after trimming.
+# Which messages stay pinned, and why must the first retained tool result keep its request?
+# The low context cap applies only in this Python process; inspect the retained messages:
+#   python -c "import harness; harness.MAX_CONTEXT_CHARS=15; messages=[{'role':'system','content':'system'},{'role':'user','content':'task'},{'role':'assistant','content':'long tool request'},{'role':'user','content':'Tool result: ok'}]; print(harness.trim_messages(messages,pinned=2))"
 def trim_messages(messages, pinned=1):
     """Keep the first `pinned` messages and the newest others under MAX_CONTEXT_CHARS.
     run_agent() pins the system prompt, the history and the task, so the model never
@@ -466,67 +489,36 @@ def run_agent(task, history=None):
 
 
 def _run_task(task, history):
-    started = time.monotonic()
-    messages = [{"role": "system", "content": system_prompt()}]
-    messages += (history or [])[-MAX_HISTORY_MESSAGES:]
-    messages.append({"role": "user", "content": task})
-    pinned = len(messages)  # system prompt + history + task: trim_messages() never drops these
+    recent_history = (history or [])[-MAX_HISTORY_MESSAGES:]
     log_event("task", task=task, provider=config.LLM_PROVIDER,
               model=config.PROVIDERS[config.LLM_PROVIDER]["model"])
 
-    result = {"question": task, "answer": None, "sources": [], "steps": 0,
-              "tools_used": [], "stopped": None, "seconds": 0, "history": []}
     last_edit_step = 0
     last_check = {"name": None, "ok": False, "step": 0}
     blocked = 0  # answers refused because no check passed after the last edit
 
-    for step in range(1, MAX_STEPS + 1):
-        if time.monotonic() - started > TIMEOUT_SECONDS:
-            result["stopped"] = "timeout"
-            break
-        result["steps"] = step
-        try:
-            reply = llm.chat_with_retries(messages, log=lambda message: log_event("retry", message=message))
-        except Exception as error:  # the LLM is unreachable even after retries
-            log_event("llm_error", step=step, error=f"{type(error).__name__}: {error}")
-            result["stopped"] = "llm_error"
-            break
-        messages.append({"role": "assistant", "content": reply})
+    def should_stop(started, result):
+        return "timeout" if time.monotonic() - started > TIMEOUT_SECONDS else None
 
-        try:
-            action = parse_reply(reply)
-        except ValueError as error:  # bad JSON: tell the model and let it try again
-            log_event("bad_json", step=step, reply=reply, error=str(error))
-            messages.append({"role": "user", "content": f"Error: {error}. Reply with ONE JSON object."})
-            continue
+    def answer_guard(action, result, step):
+       
+        nonlocal blocked
+        if not (REQUIRE_CHECK_AFTER_EDIT and last_edit_step
+                and not (last_check["ok"] and last_check["step"] > last_edit_step)):
+            return None
+        log_event("blocked_answer", step=step, last_edit_step=last_edit_step, last_check=last_check)
+        blocked += 1
+        if blocked >= MAX_BLOCKED_ANSWERS:
+            result["stopped"] = "stuck"
+            result["answer"] = (f"Stopped: tried to finish {blocked} times, but check "
+                                f"{last_check['name']!r} did not pass after the last edit. Run it yourself "
+                                f"(python scripts/smoke_test.py) and read the FAIL or TODO line.")
+            return None
+        return ("Error: you edited the code after your last check. "
+                "Run the check for this request and make it pass before you answer.")
 
-        if "answer" in action:
-            if REQUIRE_CHECK_AFTER_EDIT and last_edit_step and not (last_check["ok"] and last_check["step"] > last_edit_step):
-                log_event("blocked_answer", step=step, last_edit_step=last_edit_step, last_check=last_check)
-                blocked += 1
-                if blocked >= MAX_BLOCKED_ANSWERS:  # stuck: it keeps trying to finish without a passing check
-                    result["stopped"] = "stuck"
-                    result["answer"] = (f"Stopped: tried to finish {blocked} times, but check "
-                                        f"{last_check['name']!r} did not pass after the last edit. Run it yourself "
-                                        f"(python scripts/smoke_test.py) and read the FAIL or TODO line.")
-                    break
-                messages.append({"role": "user", "content": (
-                    "Error: you edited the code after your last check. "
-                    "Run the check for this request and make it pass before you answer."
-                )})
-                continue
-            result["answer"] = str(action["answer"])
-            result["stopped"] = "answer"
-            break
-
-        error = validate_call(action)
-        if error:  # wrong tool call: send the error back so the model can fix it
-            log_event("bad_tool_call", step=step, call=action, error=error)
-            messages.append({"role": "user", "content": f"Error: {error}"})
-            continue
-
-        output = run_tool(action)
-        result["tools_used"].append(action["tool"])
+    def record_tool_result(action, output, step, result):
+        nonlocal last_edit_step, last_check
         try:
             tool_result = json.loads(output)
         except json.JSONDecodeError:
@@ -536,22 +528,26 @@ def _run_task(task, history):
             last_edit_step = step
         if action["tool"] == "run_check":
             last_check = {"name": action["args"].get("name"), "ok": bool(tool_result.get("ok")), "step": step}
-        log_event("tool", step=step, call=action, result=output)
-        messages.append({"role": "user", "content": f"Tool result: {output}"})
-        messages = trim_messages(messages, pinned)
 
-    if result["stopped"] is None:  # the loop used all its steps without an answer
-        result["stopped"] = "max_steps"
-    if result["answer"] is None:
-        result["answer"] = f"Stopped before finishing ({result['stopped']})."
+    result = agent.run_conversation(
+        task,
+        system_prompt=system_prompt(),
+        history=recent_history,
+        max_steps=MAX_STEPS,
+        chat=lambda messages, log: llm.chat_with_retries(messages, log=log),
+        parse_reply=parse_reply,
+        validate_call=validate_call,
+        run_tool=run_tool,
+        log_event=log_event,
+        should_stop=should_stop,
+        answer_guard=answer_guard,
+        on_tool=record_tool_result,
+        trim_messages=trim_messages,
+        pinned_messages=2 + len(recent_history),
+        history_for_result=history or [],
+        unfinished_answer=lambda stopped: f"Stopped before finishing ({stopped}).",
+    )
     result["sources"] = list(dict.fromkeys(source for source in result["sources"] if source))
-    result["seconds"] = round(time.monotonic() - started, 1)
-    result["history"] = (history or []) + [
-        {"role": "user", "content": task},
-        {"role": "assistant", "content": json.dumps({"answer": result["answer"]}, ensure_ascii=False)},
-    ]
-    log_event("finish", stopped=result["stopped"], steps=result["steps"],
-              tools=result["tools_used"], seconds=result["seconds"], answer=result["answer"])
     return result
 
 
