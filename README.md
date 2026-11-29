@@ -8,10 +8,12 @@ The project has two layers:
 
 * **The RAG system** (`rag.py`, `answer.py`, `tools.py`, `llm.py`) is the target. It loads the
   documents, searches them, and turns the best passages into an answer with citations.
-* **The Q&A agent** (`agent.py`, Sessions 1-2) is the loop you complete: a model can only reply with
-  text, and the loop turns that text into searches, tool calls and a final answer.
+* **The Q&A agent** (`agent.py`, Sessions 1-2) is the workflow you complete: `tools.py` supplies the
+  shared loop, and the agent supplies its prompt, tools, and student TODO hooks.
 * **The coding harness** (`harness.py`, Session 3) is given complete. You ask it, in plain English, to
   build the empty functions of the RAG system, and you check what it wrote.
+* **The shared conversation loop** (`agent.py`) handles the common JSON/tool-call cycle;
+  each agent keeps its own tools, limits, and workflow policies. The Q&A TODO hooks remain in `agent.py`.
 
 By the end you have a personalized harness tuned for RAG: it retrieves before it answers, cites
 the chunks it used, refuses to guess, and logs every step so you can see why it failed.
@@ -42,8 +44,8 @@ python scripts/smoke_test.py
 | `rag.py` | 3 | **built with the harness:** load documents → chunks → embeddings → ChromaDB index → `search_docs()` (empty functions + specification) |
 | `answer.py` | 3 | **built with the harness:** answer from the best chunks, with citations like `[1]`, or "I don't know" |
 | `harness.py` | 3 | **given complete:** the coding harness you ask to build `rag.py` and `answer.py` (see below) |
-| `tools.py` | 1–2 | the tool registry: `search_docs`, `calculator`, `get_deadline`, plus `validate_call()` |
-| `agent.py` | 1–2 | **you complete it:** the Q&A agent loop (7 short TODOs): prompt rules, JSON check, log, timeout, tool call |
+| `tools.py` | 1–2 | the Q&A tool registry; `describe_registry()` formats either agent's tool list |
+| `agent.py` | 1–2 | the shared conversation loop plus Q&A policy and TODO hooks (7 short TODOs): prompt rules, JSON check, log, timeout, tool call |
 | `llm.py` | all | `chat()` for every provider (one OpenAI-compatible client) and `chat_with_retries()` (given complete: the harness needs it) |
 | `eval_runner.py` | 5 | runs `eval/questions.json` and shows a results table with failures flagged |
 | `data/` | | the 34 KFUPM documents in three folders: `kfupm_raw/` (plain text, default, used in the slides), `kfupm_structured/` (Markdown), `kfupm_pdf/` (originals), plus `deadlines.csv`. See `data/README.md` |
@@ -69,6 +71,8 @@ In Colab, put `!` in front: `!python harness.py "..."`.
 
 It prints every step while it works (`read_file`, `edit_file`, `run_check`, ...) and ends with its
 answer. **One request per run:** each run starts fresh and does not remember the previous one.
+`TODO (Explore)` comments in `harness.py` are discussion prompts; they do not mean the harness is
+unfinished.
 
 **One step per request works best.** A good order for Session 3:
 
@@ -105,8 +109,8 @@ tool calls, and `llm.py` talks to the model. `chat_server.py`, `eval_runner.py` 
 `scripts/smoke_test.py` all call `agent.run_agent()`, so keep its return contract (documented in
 the file).
 
-The scaffold already has the loop, the JSON parsing, the error handling and the result contract.
-You fill in seven small TODOs:
+`agent.run_conversation()` supplies the common loop, error handling and result contract. The
+Q&A agent supplies its parser, logger, timeout and tool-execution hooks. You fill in seven TODOs:
 
 1. **Prompt rules (TODOs 1–3):** tell the model to search first, cite sources, and say
    "I don't know".
@@ -114,6 +118,8 @@ You fill in seven small TODOs:
 3. **`log_event()` (TODO 5):** append one JSON line to `config.LOG_FILE`.
 4. **`run_agent()` (TODOs 6–7):** add the timeout check, then validate and run the tool call
    and send the result back.
+
+Instructor notes for explaining each exercise: [docs/agent_todos.md](./docs/agent_todos.md).
 
 A harness that is good at RAG does five things:
 
